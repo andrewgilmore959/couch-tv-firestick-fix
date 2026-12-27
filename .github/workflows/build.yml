@@ -1,0 +1,78 @@
+
+name: Build Patched Couch TV
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Download our patch
+        uses: actions/checkout@v4
+
+      - name: Download Couch TV source
+        uses: actions/checkout@v4
+        with:
+          repository: Seagey/couch-tv
+          ref: v0.13.45
+          path: upstream
+          persist-credentials: false
+
+      - name: Apply Fire OS 6 fix
+        working-directory: upstream
+        run: |
+          git apply --check ../fireos6-startup.patch
+          git apply ../fireos6-startup.patch
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Build Couch TV interface
+        working-directory: upstream/remote
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Compile and test APK
+        working-directory: upstream
+        run: |
+          chmod +x tv-home/android/gradlew
+          tv-home/android/gradlew -p on-tv/android --no-daemon \
+            testGithubDebugUnitTest --tests dev.couchtv.ontv.FireHomeWindowTest
+
+          tv-home/android/gradlew -p on-tv/android --no-daemon \
+            assembleGithubWatch
+
+      - name: Prepare APK
+        run: |
+          cp upstream/on-tv/android/app/build/outputs/apk/github/watch/app-github-watch.apk \
+            couch-tv-fireos6-test.apk
+
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify \
+            --print-certs couch-tv-fireos6-test.apk
+
+      - name: Upload finished APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Couch-TV-FireOS6
+          path: couch-tv-fireos6-test.apk
+          if-no-files-found: error
