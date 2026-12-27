@@ -1,0 +1,130 @@
+--- a/on-tv/android/app/src/main/java/dev/couchtv/ontv/SelfRepair.kt
++++ b/on-tv/android/app/src/main/java/dev/couchtv/ontv/SelfRepair.kt
+@@ -91,6 +91,15 @@
+         fun repair(c: Context) {
+             WakeReturn.publishSwitchOn(c)   // the home may have moved to the other Couch TV app: say who opens at switch on
+             if (!PlayRules.changesTvRules(BuildConfig.FLAVOR)) return
++            // Fire OS 6 may restore this persisted job but never deliver BOOT_COMPLETED to the app.
++            // Without the foreground bridge the usage watcher has no long-lived process. Do not
++            // depend on the TV's own ADB (blocked on 6.7.1.1), or on the accessibility binding.
++            if (FireHomeWindow.shouldRecoverUsageBridge(Build.VERSION.SDK_INT, FireHome.isFireTv,
++                    App.homeEnabled(c), FireHome.usageAllowed)) {
++                Log.i(TAG, "Fire OS 6: ensuring the usage-watch bridge is running")
++                App.startService(c) // idempotent: existing service gets onStartCommand, not onCreate
++                FireHome.poke()    // idempotent: reuses the existing watcher lock
++            }
+             // 1. the watch: switch it back on when it is gone (never against the person's choice), bind it again when it is listed but not running
+             val listed = watchListed(c)
+             val p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+--- a/on-tv/android/app/src/main/java/dev/couchtv/ontv/FireHome.kt
++++ b/on-tv/android/app/src/main/java/dev/couchtv/ontv/FireHome.kt
+@@ -289,8 +289,11 @@
+         Log.i(TAG, "watching for Amazon's home (usage events)")
+         val usm = App.instance.getSystemService(UsageStatsManager::class.java)
+         val power = App.instance.getSystemService(PowerManager::class.java)
+-        var since = System.currentTimeMillis()
+-        var lastStamp = since   // newest event already handled
++        val started = System.currentTimeMillis()
++        val uptime = android.os.SystemClock.elapsedRealtime()
++        var lastStamp = FireHomeWindow.coldUsageCursor(started, uptime, android.os.Build.VERSION.SDK_INT <= 25)
++        var bootScan = lastStamp < started
++        var since = lastStamp
+         while (wanted && usageAllowed && !WatchService.connected) {
+             Thread.sleep(if (power.isInteractive) 500 else 3_000)
+             val now = System.currentTimeMillis()
+@@ -298,20 +301,35 @@
+             // come up after Netflix or Prime Video, and its MOVE_TO_FOREGROUND arrived in the usage log that
+             // late, stamped with the earlier time, so a 1 s overlap missed it and Home stayed on Amazon's.
+             // Events at or before lastStamp were handled already, so none causes a second jump.
+-            val events = runCatching { usm.queryEvents(since - USAGE_LOOKBACK_MS, now) }.getOrNull() ?: continue
++            val events = runCatching { usm.queryEvents((since - USAGE_LOOKBACK_MS).coerceAtLeast(0L), now) }.getOrNull() ?: continue
+             since = now
+             val e = UsageEvents.Event()
+             var amazonInFront = false
++            var bootPkg: String? = null
++            var bootCls: String? = null
+             while (events.getNextEvent(e)) {
+                 if (e.eventType != UsageEvents.Event.MOVE_TO_FOREGROUND) continue
+                 if (e.timeStamp <= lastStamp) continue
+                 lastStamp = e.timeStamp
++                if (bootScan) {
++                    val system = e.packageName in notScreens
++                    amazonInFront = FireHomeWindow.bootFrontIsHome(amazonInFront, system, isAmazonHome(e.packageName, e.className))
++                    if (!system) { bootPkg = e.packageName; bootCls = e.className }
++                    continue
++                }
+                 Log.i(TAG, "front: ${e.packageName}")
+                 seen(e.packageName, e.className)   // keeps amazonHomeInFront true to the screen without the accessibility watch
+                 when {
+                     isAmazonHome(e.packageName, e.className) -> amazonInFront = true
+                     e.packageName == BuildConfig.APPLICATION_ID || e.packageName == AMAZON_HOME -> amazonInFront = false
+                 }
++            }
++            if (bootScan) {
++                bootScan = false
++                if (bootPkg != null) seen(bootPkg, bootCls)
++                Log.i(TAG, "Fire OS 6 boot usage scan: $bootPkg/$bootCls")
++                // Never open over a sleeping TV, a real app, a settings screen or an unknown screen.
++                if (!power.isInteractive) amazonInFront = false
+             }
+             if (amazonInFront) { Log.i(TAG, "Amazon's home came forward, jumping"); jump() }
+         }
+--- a/on-tv/android/app/src/main/java/dev/couchtv/ontv/FireHomeWindow.kt
++++ b/on-tv/android/app/src/main/java/dev/couchtv/ontv/FireHomeWindow.kt
+@@ -9,6 +9,21 @@
+      */
+     const val BOOT_WINDOW_MS = 2 * 60_000L
+     fun justRestarted(sinceBootMs: Long): Boolean = sinceBootMs in 0 until BOOT_WINDOW_MS
++
++    /** The persisted job must restore the process for the legacy Fire OS usage watcher. */
++    fun shouldRecoverUsageBridge(sdk: Int, fireTv: Boolean, homeOn: Boolean, usageAllowed: Boolean): Boolean =
++        sdk in 23..25 && fireTv && homeOn && usageAllowed
++
++    // The older stick can take several minutes to finish booting. Only inspect this boot's events,
++    // never a previous session, and never enable retrospective opens outside this short boot window.
++    const val USAGE_BOOT_WINDOW_MS = 5 * 60_000L
++    fun coldUsageCursor(nowMs: Long, uptimeMs: Long, legacy: Boolean): Long =
++        if (legacy && uptimeMs in 0 until USAGE_BOOT_WINDOW_MS) (nowMs - uptimeMs - 1L).coerceAtLeast(0L)
++        else nowMs
++
++    /** On the initial scan only the latest non-system foreground event can justify a jump. */
++    fun bootFrontIsHome(previous: Boolean, isSystem: Boolean, isHome: Boolean): Boolean =
++        if (isSystem) previous else isHome
+ 
+     /**
+      * After a jump, jump again only while the last screen that came forward is another home and
+--- a/on-tv/android/app/src/test/java/dev/couchtv/ontv/FireHomeWindowTest.kt
++++ b/on-tv/android/app/src/test/java/dev/couchtv/ontv/FireHomeWindowTest.kt
+@@ -5,6 +5,32 @@
+ 
+ class FireHomeWindowTest {
+     private val amazon = "com.amazon.tv.launcher"
++
++    @Test fun fireOs6RepairRestartsOnlyAnEnabledUsageBridge() {
++        assertTrue(FireHomeWindow.shouldRecoverUsageBridge(25, true, true, true))
++        assertFalse(FireHomeWindow.shouldRecoverUsageBridge(28, true, true, true))
++        assertFalse(FireHomeWindow.shouldRecoverUsageBridge(25, false, true, true))
++        assertFalse(FireHomeWindow.shouldRecoverUsageBridge(25, true, false, true))
++        assertFalse(FireHomeWindow.shouldRecoverUsageBridge(25, true, true, false))
++    }
++
++    @Test fun bootCursorNeverReadsAnEarlierSessionOrLateStartup() {
++        assertEquals(939_999L, FireHomeWindow.coldUsageCursor(1_000_000L, 60_000L, true))
++        assertEquals(1_000_000L, FireHomeWindow.coldUsageCursor(1_000_000L, 300_000L, true))
++        assertEquals(1_000_000L, FireHomeWindow.coldUsageCursor(1_000_000L, 60_000L, false))
++        assertEquals(0L, FireHomeWindow.coldUsageCursor(100L, 200L, true))
++    }
++
++    @Test fun initialUsageScanNeverReopensOverALaterAppOrSettings() {
++        var home = FireHomeWindow.bootFrontIsHome(false, false, true)
++        assertTrue(home)
++        home = FireHomeWindow.bootFrontIsHome(home, true, false)
++        assertTrue(home) // a system overlay is ignored
++        home = FireHomeWindow.bootFrontIsHome(home, false, false)
++        assertFalse(home) // real app, settings or Couch TV itself wins
++        assertFalse(FireHomeWindow.bootFrontIsHome(false, true, false))
++    }
++
+ 
+     @Test fun actualHomeStillReturnsToCouchTv() {
+         assertTrue(FireHomeWindow.isHome(amazon, "$amazon.ui.HomeActivity_vNext"))
